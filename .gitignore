@@ -1,0 +1,13 @@
+# binary
+dist/
+models/
+*.test
+*.prof
+*.out
+
+# scratch
+.DS_Store
+logs/
+COMMIT.md
+REVIEW.md
+

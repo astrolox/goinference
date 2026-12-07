@@ -1,0 +1,816 @@
+//go:build s4asm
+
+#include "textflag.h"
+
+// Hand-written four-row decode kernels (see s4_decode_amd64.go for the
+// contract). Lane r of every four-lane vector is weight row r.
+//
+// Q4_K registers across the superblock loop:
+//   R8..R11  the four weight rows (advance 144)
+//   SI       activation codes (advance 256)
+//   DI       activation 16-code sums (advance 32)
+//   DX       dx, one float64 per superblock (advance 8)
+//   R12      superblocks left
+//   Y0..Y3   the rows' i32 accumulators
+//   Y4..Y7   the rows' 8 scales as i16, in both 128-bit halves
+//   X8       the rows' F32 running totals (lane r = row r)
+//   X9       the rows' offset sums (lane r = row r)
+//   Y15      0x0F bytes
+
+DATA s4q4k0F<>+0(SB)/4, $0x0F0F0F0F
+GLOBL s4q4k0F<>(SB), RODATA|NOPTR, $4
+DATA s4q4kFFFF<>+0(SB)/4, $0x0000FFFF
+GLOBL s4q4kFFFF<>(SB), RODATA|NOPTR, $4
+DATA s4q4k7FFF<>+0(SB)/4, $0x00007FFF
+GLOBL s4q4k7FFF<>(SB), RODATA|NOPTR, $4
+DATA s4q4k8000<>+0(SB)/4, $0x00008000
+GLOBL s4q4k8000<>(SB), RODATA|NOPTR, $4
+DATA s4q4k0400<>+0(SB)/4, $0x00000400
+GLOBL s4q4k0400<>(SB), RODATA|NOPTR, $4
+DATA s4q4k7BFF<>+0(SB)/4, $0x00007BFF
+GLOBL s4q4k7BFF<>(SB), RODATA|NOPTR, $4
+DATA s4q4kRebias<>+0(SB)/4, $0x38000000
+GLOBL s4q4kRebias<>(SB), RODATA|NOPTR, $4
+
+// SCALES builds row RP's scale vector in YSV from the 12 packed bytes
+// w[4:16]: sc03 = pa&0x3F.., sc47 = pc&0x0F.. | (pa>>2)&0x30..
+#define SCALES(RP, XSV, YSV) \
+	MOVL 4(RP), AX \
+	MOVL 12(RP), BX \
+	MOVL AX, CX \
+	ANDL $0x3F3F3F3F, AX \
+	SHRL $2, CX \
+	ANDL $0x30303030, CX \
+	ANDL $0x0F0F0F0F, BX \
+	ORL CX, BX \
+	VMOVD AX, XSV \
+	VPINSRD $1, BX, XSV, XSV \
+	VPBROADCASTQ XSV, XSV \
+	VPMOVSXBW XSV, YSV
+
+// MINS builds row RP's 8 minimums as bytes in the low qword of XDST:
+// mn03 = pb&0x3F.., mn47 = (pc>>4)&0x0F.. | (pb>>2)&0x30..
+#define MINS(RP, XDST) \
+	MOVL 8(RP), AX \
+	MOVL 12(RP), BX \
+	MOVL AX, CX \
+	ANDL $0x3F3F3F3F, AX \
+	SHRL $2, CX \
+	ANDL $0x30303030, CX \
+	SHRL $4, BX \
+	ANDL $0x0F0F0F0F, BX \
+	ORL CX, BX \
+	VMOVD AX, XDST \
+	VPINSRD $1, BX, XDST, XDST
+
+// DOT adds one 32-byte weight chunk of row RP: the low nibbles are
+// sub-block 2c, the high nibbles 2c+1. K0/K1 are the byte offsets of
+// those sub-blocks' activation codes and scale shuffles.
+#define DOT(RP, WOFF, K0, K1, YSV, YACC) \
+	VMOVDQU WOFF(RP), Y12 \
+	VPSRLW $4, Y12, Y13 \
+	VPAND Y15, Y12, Y12 \
+	VPAND Y15, Y13, Y13 \
+	VPMADDUBSW K0(SI), Y12, Y12 \
+	VPMADDUBSW K1(SI), Y13, Y13 \
+	VPSHUFB ·q4IdxS+K0(SB), YSV, Y14 \
+	VPSHUFB ·q4IdxS+K1(SB), YSV, Y11 \
+	VPMADDWD Y14, Y12, Y12 \
+	VPMADDWD Y11, Y13, Y13 \
+	VPADDD Y12, YACC, YACC \
+	VPADDD Y13, YACC, YACC
+
+// F16BITS turns the four F16 patterns in XH (zero-extended to 32 bits)
+// into four float32 in X12; it clobbers X11..X14. XBAD accumulates the
+// lanes that this bit trick does not decode (subnormal, Inf, NaN); a
+// signed zero decodes here.
+#define F16BITS(XH, XBAD) \
+	VPBROADCASTD s4q4k7FFF<>(SB), X12 \
+	VPAND X12, XH, X12 \
+	VPXOR X13, X13, X13 \
+	VPCMPGTD X13, X12, X14 \
+	VPBROADCASTD s4q4k0400<>(SB), X11 \
+	VPCMPGTD X12, X11, X11 \
+	VPAND X11, X14, X14 \
+	VPOR X14, XBAD, XBAD \
+	VPBROADCASTD s4q4k7BFF<>(SB), X11 \
+	VPCMPGTD X11, X12, X14 \
+	VPOR X14, XBAD, XBAD \
+	VPCMPEQD X13, X12, X14 \
+	VPSLLD $13, X12, X12 \
+	VPBROADCASTD s4q4kRebias<>(SB), X11 \
+	VPADDD X11, X12, X12 \
+	VPANDN X12, X14, X12 \
+	VPBROADCASTD s4q4k8000<>(SB), X11 \
+	VPAND X11, XH, X11 \
+	VPSLLD $16, X11, X11 \
+	VPOR X11, X12, X12
+
+// func s4Q4KRow4Asm(r0, r1, r2, r3 *byte, aq *int8, xb *int16, dx *float64, ns int, out *[4]float32) (ok bool)
+TEXT ·s4Q4KRow4Asm(SB), NOSPLIT, $0-73
+	MOVQ r0+0(FP), R8
+	MOVQ r1+8(FP), R9
+	MOVQ r2+16(FP), R10
+	MOVQ r3+24(FP), R11
+	MOVQ aq+32(FP), SI
+	MOVQ xb+40(FP), DI
+	MOVQ dx+48(FP), DX
+	MOVQ ns+56(FP), R12
+	VPBROADCASTD s4q4k0F<>(SB), Y15
+	VPXOR X8, X8, X8
+	TESTQ R12, R12
+	JLE done
+
+loop:
+	// offset sums: Σ_k min_k · (xb[2k] + xb[2k+1]), per row
+	VMOVDQU 0(DI), X12
+	VPHADDW 16(DI), X12, X12
+	VINSERTI128 $1, X12, Y12, Y12
+	MINS(R8, X9)
+	MINS(R10, X13)
+	VPUNPCKLQDQ X13, X9, X9
+	MINS(R9, X10)
+	MINS(R11, X13)
+	VPUNPCKLQDQ X13, X10, X10
+	VPMOVSXBW X9, Y9
+	VPMOVSXBW X10, Y10
+	VPMADDWD Y12, Y9, Y9
+	VPMADDWD Y12, Y10, Y10
+	VPHADDD Y10, Y9, Y9
+	VEXTRACTI128 $1, Y9, X10
+	VPHADDD X10, X9, X9
+
+	SCALES(R8, X4, Y4)
+	SCALES(R9, X5, Y5)
+	SCALES(R10, X6, Y6)
+	SCALES(R11, X7, Y7)
+	VPXOR X0, X0, X0
+	VPXOR X1, X1, X1
+	VPXOR X2, X2, X2
+	VPXOR X3, X3, X3
+
+	DOT(R8, 16, 0, 32, Y4, Y0)
+	DOT(R9, 16, 0, 32, Y5, Y1)
+	DOT(R10, 16, 0, 32, Y6, Y2)
+	DOT(R11, 16, 0, 32, Y7, Y3)
+	DOT(R8, 48, 64, 96, Y4, Y0)
+	DOT(R9, 48, 64, 96, Y5, Y1)
+	DOT(R10, 48, 64, 96, Y6, Y2)
+	DOT(R11, 48, 64, 96, Y7, Y3)
+	DOT(R8, 80, 128, 160, Y4, Y0)
+	DOT(R9, 80, 128, 160, Y5, Y1)
+	DOT(R10, 80, 128, 160, Y6, Y2)
+	DOT(R11, 80, 128, 160, Y7, Y3)
+	DOT(R8, 112, 192, 224, Y4, Y0)
+	DOT(R9, 112, 192, 224, Y5, Y1)
+	DOT(R10, 112, 192, 224, Y6, Y2)
+	DOT(R11, 112, 192, 224, Y7, Y3)
+
+	// mains: lane r = the sum of row r's accumulator
+	VPHADDD Y1, Y0, Y0
+	VPHADDD Y3, Y2, Y2
+	VPHADDD Y2, Y0, Y0
+	VEXTRACTI128 $1, Y0, X1
+	VPADDD X1, X0, X0
+
+	// the block scales d and dmin of the four rows
+	VMOVD 0(R8), X1
+	VPINSRD $1, 0(R9), X1, X1
+	VPINSRD $2, 0(R10), X1, X1
+	VPINSRD $3, 0(R11), X1, X1
+	VPSRLD $16, X1, X2
+	VPBROADCASTD s4q4kFFFF<>(SB), X3
+	VPAND X3, X1, X1
+	VPXOR X10, X10, X10
+	F16BITS(X1, X10)
+	VCVTPS2PD X12, Y3
+	F16BITS(X2, X10)
+	VCVTPS2PD X12, Y4
+	VPTEST X10, X10
+	JNE fallback
+
+	// (d·dx)·main − (dmin·dx)·offs in F64, narrowed to F32, added on
+	VBROADCASTSD (DX), Y5
+	VMULPD Y5, Y3, Y3
+	VCVTDQ2PD X0, Y0
+	VMULPD Y0, Y3, Y3
+	VMULPD Y5, Y4, Y4
+	VCVTDQ2PD X9, Y9
+	VMULPD Y9, Y4, Y4
+	VSUBPD Y4, Y3, Y3
+	VCVTPD2PSY Y3, X3
+	VADDPS X3, X8, X8
+
+	ADDQ $144, R8
+	ADDQ $144, R9
+	ADDQ $144, R10
+	ADDQ $144, R11
+	ADDQ $256, SI
+	ADDQ $32, DI
+	ADDQ $8, DX
+	DECQ R12
+	JNE loop
+
+done:
+	MOVQ out+64(FP), AX
+	VMOVUPS X8, (AX)
+	MOVB $1, ok+72(FP)
+	VZEROUPPER
+	RET
+
+fallback:
+	MOVB $0, ok+72(FP)
+	VZEROUPPER
+	RET
+
+// ---------------------------------------------------------------------------
+// Q5_0 and Q8_0: blocks of 32. Per block and row an i32 sum, then for the four
+// rows float32(sum)·(d·xs[b]) added to the F32 running totals in block order.
+//
+// Registers across the block loop:
+//   R8..R11  the four weight rows (advance 22 or 34)
+//   SI       activation codes (advance 32)
+//   DI       the activation block scales (advance 4)
+//   DX       Q5_0: the activation block code sums (advance 4)
+//   R12      blocks left
+//   Y0..Y3   the rows' block sums as 8 partial i32
+//   X4       lanes whose scale the bit trick does not decode
+//   X15      the rows' F32 running totals
+
+DATA s4q5Shuf<>+0(SB)/8, $0x0000000000000000
+DATA s4q5Shuf<>+8(SB)/8, $0x0101010101010101
+DATA s4q5Shuf<>+16(SB)/8, $0x0202020202020202
+DATA s4q5Shuf<>+24(SB)/8, $0x0303030303030303
+GLOBL s4q5Shuf<>(SB), RODATA|NOPTR, $32
+DATA s4q5Bits<>+0(SB)/8, $0x8040201008040201
+GLOBL s4q5Bits<>(SB), RODATA|NOPTR, $8
+DATA s4q5Ten<>+0(SB)/4, $0x10101010
+GLOBL s4q5Ten<>(SB), RODATA|NOPTR, $4
+DATA s4q5One<>+0(SB)/8, $0x0001000100010001
+DATA s4q5One<>+8(SB)/8, $0x0001000100010001
+DATA s4q5One<>+16(SB)/8, $0x0001000100010001
+DATA s4q5One<>+24(SB)/8, $0x0001000100010001
+GLOBL s4q5One<>(SB), RODATA|NOPTR, $32
+
+// Q5ROW sums one block of row RP: the unsigned code of element j is its
+// nibble (w[6+j%16], low for j<16) with bit j of the u32 at w[2] as bit 4.
+#define Q5ROW(RP, YOUT) \
+	VMOVDQU 6(RP), X5 \
+	VPSRLW $4, X5, X6 \
+	VINSERTI128 $1, X6, Y5, Y5 \
+	VPAND Y10, Y5, Y5 \
+	VPBROADCASTD 2(RP), Y6 \
+	VPSHUFB Y7, Y6, Y6 \
+	VPAND Y8, Y6, Y6 \
+	VPCMPEQB Y8, Y6, Y6 \
+	VPAND Y9, Y6, Y6 \
+	VPOR Y6, Y5, Y5 \
+	VPMADDUBSW (SI), Y5, Y5 \
+	VPMADDWD s4q5One<>(SB), Y5, YOUT
+
+// Q8ROW sums one block of row RP as |w| (unsigned) times the activation
+// code with w's sign; Y7 holds the block's activation codes. The pair sums
+// are at most 2·128·127, inside int16.
+#define Q8ROW(RP, YOUT) \
+	VMOVDQU 2(RP), Y5 \
+	VPSIGNB Y5, Y7, Y6 \
+	VPABSB Y5, Y5 \
+	VPMADDUBSW Y6, Y5, Y5 \
+	VPMADDWD s4q5One<>(SB), Y5, YOUT
+
+// ROWSUMS leaves lane r of X0 = the sum of Y(r)'s eight lanes.
+#define ROWSUMS \
+	VPHADDD Y1, Y0, Y0 \
+	VPHADDD Y3, Y2, Y2 \
+	VPHADDD Y2, Y0, Y0 \
+	VEXTRACTI128 $1, Y0, X1 \
+	VPADDD X1, X0, X0
+
+// TERM adds float32(X0)·(d·xs[b]) to the running totals.
+#define TERM \
+	VCVTDQ2PS X0, X0 \
+	VMOVD 0(R8), X1 \
+	VPINSRD $1, 0(R9), X1, X1 \
+	VPINSRD $2, 0(R10), X1, X1 \
+	VPINSRD $3, 0(R11), X1, X1 \
+	VPBROADCASTD s4q4kFFFF<>(SB), X2 \
+	VPAND X2, X1, X1 \
+	F16BITS(X1, X4) \
+	VBROADCASTSS (DI), X2 \
+	VMULPS X2, X12, X12 \
+	VMULPS X12, X0, X0 \
+	VADDPS X0, X15, X15
+
+// func s4Q5Row4Asm(r0, r1, r2, r3 *byte, aq *int8, xs *float32, as *int32, nb int, out *[4]float32) (ok bool)
+TEXT ·s4Q5Row4Asm(SB), NOSPLIT, $0-73
+	MOVQ r0+0(FP), R8
+	MOVQ r1+8(FP), R9
+	MOVQ r2+16(FP), R10
+	MOVQ r3+24(FP), R11
+	MOVQ aq+32(FP), SI
+	MOVQ xs+40(FP), DI
+	MOVQ as+48(FP), DX
+	MOVQ nb+56(FP), R12
+	VMOVDQU s4q5Shuf<>(SB), Y7
+	VPBROADCASTQ s4q5Bits<>(SB), Y8
+	VPBROADCASTD s4q5Ten<>(SB), Y9
+	VPBROADCASTD s4q4k0F<>(SB), Y10
+	VPXOR X4, X4, X4
+	VPXOR X15, X15, X15
+	TESTQ R12, R12
+	JLE done
+
+loop:
+	Q5ROW(R8, Y0)
+	Q5ROW(R9, Y1)
+	Q5ROW(R10, Y2)
+	Q5ROW(R11, Y3)
+	ROWSUMS
+	// the codes are unsigned: −16 comes off as 16 × the activation sum
+	VPBROADCASTD (DX), X1
+	VPSLLD $4, X1, X1
+	VPSUBD X1, X0, X0
+	TERM
+	ADDQ $22, R8
+	ADDQ $22, R9
+	ADDQ $22, R10
+	ADDQ $22, R11
+	ADDQ $32, SI
+	ADDQ $4, DI
+	ADDQ $4, DX
+	DECQ R12
+	JNE loop
+
+done:
+	VPTEST X4, X4
+	JNE fallback
+	MOVQ out+64(FP), AX
+	VMOVUPS X15, (AX)
+	MOVB $1, ok+72(FP)
+	VZEROUPPER
+	RET
+
+fallback:
+	MOVB $0, ok+72(FP)
+	VZEROUPPER
+	RET
+
+// func s4Q8Row4Asm(r0, r1, r2, r3 *byte, aq *int8, xs *float32, nb int, out *[4]float32) (ok bool)
+TEXT ·s4Q8Row4Asm(SB), NOSPLIT, $0-65
+	MOVQ r0+0(FP), R8
+	MOVQ r1+8(FP), R9
+	MOVQ r2+16(FP), R10
+	MOVQ r3+24(FP), R11
+	MOVQ aq+32(FP), SI
+	MOVQ xs+40(FP), DI
+	MOVQ nb+48(FP), R12
+	VPXOR X4, X4, X4
+	VPXOR X15, X15, X15
+	TESTQ R12, R12
+	JLE done
+
+loop:
+	VMOVDQU (SI), Y7
+	Q8ROW(R8, Y0)
+	Q8ROW(R9, Y1)
+	Q8ROW(R10, Y2)
+	Q8ROW(R11, Y3)
+	ROWSUMS
+	TERM
+	ADDQ $34, R8
+	ADDQ $34, R9
+	ADDQ $34, R10
+	ADDQ $34, R11
+	ADDQ $32, SI
+	ADDQ $4, DI
+	DECQ R12
+	JNE loop
+
+done:
+	VPTEST X4, X4
+	JNE fallback
+	MOVQ out+56(FP), AX
+	VMOVUPS X15, (AX)
+	MOVB $1, ok+64(FP)
+	VZEROUPPER
+	RET
+
+fallback:
+	MOVB $0, ok+64(FP)
+	VZEROUPPER
+	RET
+
+// ---------------------------------------------------------------------------
+// Q6_K: superblocks of 256 in 210 bytes — low 4 bits in w[0:128] (per
+// 128-element half: elements 0..63, nibble pairs), high 2 bits in w[128:192],
+// 16 int8 sub-block scales at w[192:208], the F16 block scale at w[208].
+// The codes are rebuilt unsigned 0..63; the −32 offset comes off as
+// 32 × (scales · activation 16-code sums).
+//
+// Registers inside a superblock:
+//   Y0..Y3   the rows' i32 accumulators
+//   Y4..Y7   the rows' 8 scales of the current half, as i16 in both halves
+//   Y8..Y11  the high-bit masks 0xC0, 0x30, 0x0C, 0x03
+//   Y15      0x0F bytes
+//   0(SP)    the rows' F32 running totals
+
+DATA s4q6kC0<>+0(SB)/4, $0xC0C0C0C0
+GLOBL s4q6kC0<>(SB), RODATA|NOPTR, $4
+DATA s4q6k30<>+0(SB)/4, $0x30303030
+GLOBL s4q6k30<>(SB), RODATA|NOPTR, $4
+DATA s4q6k0C<>+0(SB)/4, $0x0C0C0C0C
+GLOBL s4q6k0C<>(SB), RODATA|NOPTR, $4
+DATA s4q6k03<>+0(SB)/4, $0x03030303
+GLOBL s4q6k03<>(SB), RODATA|NOPTR, $4
+
+// func s4Q6KRow4Asm(r0, r1, r2, r3 *byte, aq *int8, xb *int16, dx *float64, ns int, out *[4]float32) (ok bool)
+TEXT ·s4Q6KRow4Asm(SB), NOSPLIT, $16-73
+	MOVQ r0+0(FP), R8
+	MOVQ r1+8(FP), R9
+	MOVQ r2+16(FP), R10
+	MOVQ r3+24(FP), R11
+	MOVQ aq+32(FP), SI
+	MOVQ xb+40(FP), DI
+	MOVQ dx+48(FP), DX
+	MOVQ ns+56(FP), R12
+	VPBROADCASTD s4q4k0F<>(SB), Y15
+	VPXOR X0, X0, X0
+	VMOVUPS X0, 0(SP)
+	TESTQ R12, R12
+	JLE done
+
+loop:
+	VPBROADCASTD s4q6kC0<>(SB), Y8
+	VPBROADCASTD s4q6k30<>(SB), Y9
+	VPBROADCASTD s4q6k0C<>(SB), Y10
+	VPBROADCASTD s4q6k03<>(SB), Y11
+	VPXOR X0, X0, X0
+	VPXOR X1, X1, X1
+	VPXOR X2, X2, X2
+	VPXOR X3, X3, X3
+
+	// elements 0..127
+	VPMOVSXBW 192(R8), X4
+	VINSERTI128 $1, X4, Y4, Y4
+	VPMOVSXBW 192(R9), X5
+	VINSERTI128 $1, X5, Y5, Y5
+	VPMOVSXBW 192(R10), X6
+	VINSERTI128 $1, X6, Y6, Y6
+	VPMOVSXBW 192(R11), X7
+	VINSERTI128 $1, X7, Y7, Y7
+	VPAND 0(R8), Y15, Y12
+	VPAND 128(R8), Y11, Y13
+	VPSLLW $4, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 0(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+0(SB), Y4, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y0, Y0
+	VPAND 0(R9), Y15, Y12
+	VPAND 128(R9), Y11, Y13
+	VPSLLW $4, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 0(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+0(SB), Y5, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y1, Y1
+	VPAND 0(R10), Y15, Y12
+	VPAND 128(R10), Y11, Y13
+	VPSLLW $4, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 0(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+0(SB), Y6, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y2, Y2
+	VPAND 0(R11), Y15, Y12
+	VPAND 128(R11), Y11, Y13
+	VPSLLW $4, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 0(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+0(SB), Y7, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y3, Y3
+	VPAND 32(R8), Y15, Y12
+	VPAND 128(R8), Y10, Y13
+	VPSLLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 32(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+32(SB), Y4, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y0, Y0
+	VPAND 32(R9), Y15, Y12
+	VPAND 128(R9), Y10, Y13
+	VPSLLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 32(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+32(SB), Y5, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y1, Y1
+	VPAND 32(R10), Y15, Y12
+	VPAND 128(R10), Y10, Y13
+	VPSLLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 32(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+32(SB), Y6, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y2, Y2
+	VPAND 32(R11), Y15, Y12
+	VPAND 128(R11), Y10, Y13
+	VPSLLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 32(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+32(SB), Y7, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y3, Y3
+	VMOVDQU 0(R8), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 128(R8), Y9, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 64(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+64(SB), Y4, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y0, Y0
+	VMOVDQU 0(R9), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 128(R9), Y9, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 64(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+64(SB), Y5, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y1, Y1
+	VMOVDQU 0(R10), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 128(R10), Y9, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 64(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+64(SB), Y6, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y2, Y2
+	VMOVDQU 0(R11), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 128(R11), Y9, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 64(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+64(SB), Y7, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y3, Y3
+	VMOVDQU 32(R8), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 128(R8), Y8, Y13
+	VPSRLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 96(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+96(SB), Y4, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y0, Y0
+	VMOVDQU 32(R9), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 128(R9), Y8, Y13
+	VPSRLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 96(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+96(SB), Y5, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y1, Y1
+	VMOVDQU 32(R10), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 128(R10), Y8, Y13
+	VPSRLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 96(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+96(SB), Y6, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y2, Y2
+	VMOVDQU 32(R11), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 128(R11), Y8, Y13
+	VPSRLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 96(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+96(SB), Y7, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y3, Y3
+
+	// elements 128..255
+	VPMOVSXBW 200(R8), X4
+	VINSERTI128 $1, X4, Y4, Y4
+	VPMOVSXBW 200(R9), X5
+	VINSERTI128 $1, X5, Y5, Y5
+	VPMOVSXBW 200(R10), X6
+	VINSERTI128 $1, X6, Y6, Y6
+	VPMOVSXBW 200(R11), X7
+	VINSERTI128 $1, X7, Y7, Y7
+	VPAND 64(R8), Y15, Y12
+	VPAND 160(R8), Y11, Y13
+	VPSLLW $4, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 128(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+0(SB), Y4, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y0, Y0
+	VPAND 64(R9), Y15, Y12
+	VPAND 160(R9), Y11, Y13
+	VPSLLW $4, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 128(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+0(SB), Y5, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y1, Y1
+	VPAND 64(R10), Y15, Y12
+	VPAND 160(R10), Y11, Y13
+	VPSLLW $4, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 128(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+0(SB), Y6, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y2, Y2
+	VPAND 64(R11), Y15, Y12
+	VPAND 160(R11), Y11, Y13
+	VPSLLW $4, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 128(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+0(SB), Y7, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y3, Y3
+	VPAND 96(R8), Y15, Y12
+	VPAND 160(R8), Y10, Y13
+	VPSLLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 160(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+32(SB), Y4, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y0, Y0
+	VPAND 96(R9), Y15, Y12
+	VPAND 160(R9), Y10, Y13
+	VPSLLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 160(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+32(SB), Y5, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y1, Y1
+	VPAND 96(R10), Y15, Y12
+	VPAND 160(R10), Y10, Y13
+	VPSLLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 160(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+32(SB), Y6, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y2, Y2
+	VPAND 96(R11), Y15, Y12
+	VPAND 160(R11), Y10, Y13
+	VPSLLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 160(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+32(SB), Y7, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y3, Y3
+	VMOVDQU 64(R8), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 160(R8), Y9, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 192(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+64(SB), Y4, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y0, Y0
+	VMOVDQU 64(R9), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 160(R9), Y9, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 192(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+64(SB), Y5, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y1, Y1
+	VMOVDQU 64(R10), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 160(R10), Y9, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 192(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+64(SB), Y6, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y2, Y2
+	VMOVDQU 64(R11), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 160(R11), Y9, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 192(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+64(SB), Y7, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y3, Y3
+	VMOVDQU 96(R8), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 160(R8), Y8, Y13
+	VPSRLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 224(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+96(SB), Y4, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y0, Y0
+	VMOVDQU 96(R9), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 160(R9), Y8, Y13
+	VPSRLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 224(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+96(SB), Y5, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y1, Y1
+	VMOVDQU 96(R10), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 160(R10), Y8, Y13
+	VPSRLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 224(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+96(SB), Y6, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y2, Y2
+	VMOVDQU 96(R11), Y12
+	VPSRLW $4, Y12, Y12
+	VPAND Y15, Y12, Y12
+	VPAND 160(R11), Y8, Y13
+	VPSRLW $2, Y13, Y13
+	VPOR Y13, Y12, Y12
+	VPMADDUBSW 224(SI), Y12, Y12
+	VPSHUFB ·q6IdxS+96(SB), Y7, Y14
+	VPMADDWD Y14, Y12, Y12
+	VPADDD Y12, Y3, Y3
+
+	// the −32 offset: 32 × Σ scale_k · xb_k
+	VPMOVSXBW 192(R8), Y12
+	VPMADDWD (DI), Y12, Y12
+	VPSLLD $5, Y12, Y12
+	VPSUBD Y12, Y0, Y0
+	VPMOVSXBW 192(R9), Y12
+	VPMADDWD (DI), Y12, Y12
+	VPSLLD $5, Y12, Y12
+	VPSUBD Y12, Y1, Y1
+	VPMOVSXBW 192(R10), Y12
+	VPMADDWD (DI), Y12, Y12
+	VPSLLD $5, Y12, Y12
+	VPSUBD Y12, Y2, Y2
+	VPMOVSXBW 192(R11), Y12
+	VPMADDWD (DI), Y12, Y12
+	VPSLLD $5, Y12, Y12
+	VPSUBD Y12, Y3, Y3
+
+	ROWSUMS
+	MOVWLZX 208(R8), AX
+	VMOVD AX, X1
+	MOVWLZX 208(R9), AX
+	VPINSRD $1, AX, X1, X1
+	MOVWLZX 208(R10), AX
+	VPINSRD $2, AX, X1, X1
+	MOVWLZX 208(R11), AX
+	VPINSRD $3, AX, X1, X1
+	VPXOR X10, X10, X10
+	F16BITS(X1, X10)
+	VPTEST X10, X10
+	JNE fallback
+
+	// (d·dx)·main in F64, narrowed to F32, added on
+	VCVTPS2PD X12, Y3
+	VBROADCASTSD (DX), Y5
+	VMULPD Y5, Y3, Y3
+	VCVTDQ2PD X0, Y0
+	VMULPD Y0, Y3, Y3
+	VCVTPD2PSY Y3, X3
+	VMOVUPS 0(SP), X4
+	VADDPS X3, X4, X4
+	VMOVUPS X4, 0(SP)
+
+	ADDQ $210, R8
+	ADDQ $210, R9
+	ADDQ $210, R10
+	ADDQ $210, R11
+	ADDQ $256, SI
+	ADDQ $32, DI
+	ADDQ $8, DX
+	DECQ R12
+	JNE loop
+
+done:
+	MOVQ out+64(FP), AX
+	VMOVUPS 0(SP), X0
+	VMOVUPS X0, (AX)
+	MOVB $1, ok+72(FP)
+	VZEROUPPER
+	RET
+
+fallback:
+	MOVB $0, ok+72(FP)
+	VZEROUPPER
+	RET

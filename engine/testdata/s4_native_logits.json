@@ -1,0 +1,81 @@
+{
+  "note": "Recorded logits of the S4 reference with native reads on Q4_K_M files.",
+  "paths": [
+    {
+      "model": "TinyLlama-1.1B",
+      "policy": "native-i16-i32",
+      "load": "native",
+      "top1": [
+        2760,
+        399,
+        338,
+        4637,
+        322
+      ],
+      "sha256_16": [
+        "9e0d892d86dff8b2",
+        "8c763c36936f975b",
+        "a6736f0a3706f876",
+        "711d5f09d5d449c3",
+        "66e90e569221faa5"
+      ]
+    },
+    {
+      "model": "TinyLlama-1.1B",
+      "policy": "native:c8-i16-i32",
+      "load": "native",
+      "top1": [
+        2760,
+        399,
+        338,
+        4637,
+        322
+      ],
+      "sha256_16": [
+        "b9d22b0b37225fe3",
+        "f18b8e1daaab1d53",
+        "c0a97ff78fd4d3f5",
+        "633d16025b390be1",
+        "b0419fae81702667"
+      ]
+    },
+    {
+      "model": "SmolLM2-135M",
+      "policy": "native-i16-i32",
+      "load": "native",
+      "top1": [
+        198,
+        28,
+        288,
+        260,
+        4052
+      ],
+      "sha256_16": [
+        "83b7b41bc85fbc11",
+        "7865ee1a3599c9dc",
+        "97327752c0af2dc4",
+        "164e7ab5519d3f87",
+        "8349e2d6a0541664"
+      ]
+    },
+    {
+      "model": "SmolLM2-135M",
+      "policy": "native:c8-i16-i32",
+      "load": "native",
+      "top1": [
+        198,
+        28,
+        288,
+        260,
+        4052
+      ],
+      "sha256_16": [
+        "402fbec6c8e75b51",
+        "44af2a35b9763ebc",
+        "87f3a0e2e314cbd4",
+        "b69ba7bddc122dcc",
+        "608c3788fc776838"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,124 @@
+{
+ "artifact": "SmolLM2-135M-Instruct chat template (tokenizer_config.json, HuggingFaceTB): rendered with jinja2 3.1.4 ImmutableSandboxedEnvironment(trim_blocks, lstrip_blocks) as transformers' apply_chat_template, add_generation_prompt=True; ids from Python tokenizers 0.20.0",
+ "cases": [
+  {
+   "conversation": [
+    {
+     "role": "user",
+     "content": "What is the capital of France?"
+    }
+   ],
+   "oracle_text": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n",
+   "oracle_ids": [
+    1,
+    9690,
+    198,
+    2683,
+    359,
+    253,
+    5356,
+    5646,
+    11173,
+    3365,
+    3511,
+    308,
+    34519,
+    28,
+    7018,
+    411,
+    407,
+    19712,
+    8182,
+    2,
+    198,
+    1,
+    4093,
+    198,
+    1780,
+    314,
+    260,
+    3575,
+    282,
+    4649,
+    47,
+    2,
+    198,
+    1,
+    520,
+    9531,
+    198
+   ]
+  },
+  {
+   "conversation": [
+    {
+     "role": "system",
+     "content": "You answer in one word."
+    },
+    {
+     "role": "user",
+     "content": "Capital of Italy?"
+    },
+    {
+     "role": "assistant",
+     "content": "Rome."
+    },
+    {
+     "role": "user",
+     "content": "And of Spain, in 2024?"
+    }
+   ],
+   "oracle_text": "<|im_start|>system\nYou answer in one word.<|im_end|>\n<|im_start|>user\nCapital of Italy?<|im_end|>\n<|im_start|>assistant\nRome.<|im_end|>\n<|im_start|>user\nAnd of Spain, in 2024?<|im_end|>\n<|im_start|>assistant\n",
+   "oracle_ids": [
+    1,
+    9690,
+    198,
+    2683,
+    2988,
+    281,
+    582,
+    2229,
+    30,
+    2,
+    198,
+    1,
+    4093,
+    198,
+    39832,
+    282,
+    7158,
+    47,
+    2,
+    198,
+    1,
+    520,
+    9531,
+    198,
+    46292,
+    30,
+    2,
+    198,
+    1,
+    4093,
+    198,
+    3528,
+    282,
+    7476,
+    28,
+    281,
+    216,
+    34,
+    32,
+    34,
+    36,
+    47,
+    2,
+    198,
+    1,
+    520,
+    9531,
+    198
+   ]
+  }
+ ]
+}

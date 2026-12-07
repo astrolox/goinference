@@ -1,0 +1,261 @@
+{
+ "artifact": "gpt2 pre-tokenizer chunks: Python tokenizers 0.20.0 ByteLevel(add_prefix_space=False, use_regex=True), the GPT-2 regex",
+ "cases": [
+  {
+   "text": "The river rises in the hills to the north of the town and",
+   "chunks": [
+    "The",
+    " river",
+    " rises",
+    " in",
+    " the",
+    " hills",
+    " to",
+    " the",
+    " north",
+    " of",
+    " the",
+    " town",
+    " and"
+   ]
+  },
+  {
+   "text": "In 2024, 12.5% of 1,000 people paid $3.99.",
+   "chunks": [
+    "In",
+    " 2024",
+    ",",
+    " 12",
+    ".",
+    "5",
+    "%",
+    " of",
+    " 1",
+    ",",
+    "000",
+    " people",
+    " paid",
+    " $",
+    "3",
+    ".",
+    "99",
+    "."
+   ]
+  },
+  {
+   "text": "I'm sure they'll say we've done it, but DON'T, it's John'S.",
+   "chunks": [
+    "I",
+    "'m",
+    " sure",
+    " they",
+    "'ll",
+    " say",
+    " we",
+    "'ve",
+    " done",
+    " it",
+    ",",
+    " but",
+    " DON",
+    "'",
+    "T",
+    ",",
+    " it",
+    "'s",
+    " John",
+    "'",
+    "S",
+    "."
+   ]
+  },
+  {
+   "text": "'s 're 'Ve 'LL 'd 'S 'T 'M 'D 'RE",
+   "chunks": [
+    "'s",
+    " '",
+    "re",
+    " '",
+    "Ve",
+    " '",
+    "LL",
+    " '",
+    "d",
+    " '",
+    "S",
+    " '",
+    "T",
+    " '",
+    "M",
+    " '",
+    "D",
+    " '",
+    "RE"
+   ]
+  },
+  {
+   "text": "Hello's big ll to ve a1b",
+   "chunks": [
+    "Hello",
+    "'s",
+    " big",
+    " ll",
+    " to",
+    " ve",
+    " a",
+    "1",
+    "b"
+   ]
+  },
+  {
+   "text": "café naïve résumé Straße",
+   "chunks": [
+    "café",
+    " naïve",
+    " résumé",
+    " Straße"
+   ]
+  },
+  {
+   "text": "日本語のテキスト and 中文",
+   "chunks": [
+    "日本語のテキスト",
+    " and",
+    " 中文"
+   ]
+  },
+  {
+   "text": "emoji 🙂👍 mixed",
+   "chunks": [
+    "emoji",
+    " 🙂👍",
+    " mixed"
+   ]
+  },
+  {
+   "text": "a  b   c    d",
+   "chunks": [
+    "a",
+    " ",
+    " b",
+    "  ",
+    " c",
+    "   ",
+    " d"
+   ]
+  },
+  {
+   "text": "line one\nline two\n\nline four\r\n",
+   "chunks": [
+    "line",
+    " one",
+    "\n",
+    "line",
+    " two",
+    "\n",
+    "\n",
+    "line",
+    " four",
+    "\r\n"
+   ]
+  },
+  {
+   "text": "tab\tseparated\t\tvalues \tx",
+   "chunks": [
+    "tab",
+    "\t",
+    "separated",
+    "\t",
+    "\t",
+    "values",
+    " ",
+    "\t",
+    "x"
+   ]
+  },
+  {
+   "text": "trailing spaces   ",
+   "chunks": [
+    "trailing",
+    " spaces",
+    "   "
+   ]
+  },
+  {
+   "text": "   leading spaces",
+   "chunks": [
+    "  ",
+    " leading",
+    " spaces"
+   ]
+  },
+  {
+   "text": "x² + y³ = Ⅻ and ٣٤ and ½ and x²³",
+   "chunks": [
+    "x",
+    "²",
+    " +",
+    " y",
+    "³",
+    " =",
+    " Ⅻ",
+    " and",
+    " ٣٤",
+    " and",
+    " ½",
+    " and",
+    " x",
+    "²³"
+   ]
+  },
+  {
+   "text": "no break　ideographic space",
+   "chunks": [
+    "no",
+    " ",
+    "break",
+    "　",
+    "ideographic",
+    " space"
+   ]
+  },
+  {
+   "text": "def f(x):\n    return x**2  # square\n",
+   "chunks": [
+    "def",
+    " f",
+    "(",
+    "x",
+    "):",
+    "\n   ",
+    " return",
+    " x",
+    "**",
+    "2",
+    " ",
+    " #",
+    " square",
+    "\n"
+   ]
+  },
+  {
+   "text": "!!! ??? ... --- ((())) !!'s x 's",
+   "chunks": [
+    "!!!",
+    " ???",
+    " ...",
+    " ---",
+    " ((()))",
+    " !!'",
+    "s",
+    " x",
+    " '",
+    "s"
+   ]
+  },
+  {
+   "text": "",
+   "chunks": []
+  }
+ ]
+}
