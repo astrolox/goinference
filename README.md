@@ -6,6 +6,10 @@ A single-binary, pure-Go, CPU-only, text-in/text-out LLM engine that runs
 GGUF checkpoints from the command line. It is deterministic and built
 readable before fast.
 
+## asciinema
+
+[![asciicast](docs/asciicast.svg)](https://asciinema.org/a/DiwZ1FcCNDcx6KpE)
+
 ## Building
 
 Requires **Go 1.27** (the `toolchain` line in `go.mod` fetches it
